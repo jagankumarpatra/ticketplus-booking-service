@@ -8,6 +8,15 @@ const userSchema = new Schema({
 userSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 export const User = model("User", userSchema);
 
+const bookingSchema = new Schema({
+  userId: { type: Schema.Types.ObjectId, required: true }, eventId: { type: Schema.Types.ObjectId, required: true },
+  splitRoomId: { type: Schema.Types.ObjectId, default: null }, seatIds: [{ type: Schema.Types.ObjectId }],
+  seatLabels: [String], totalAmountInr: { type: Number, required: true }, razorpayPaymentId: { type: String, unique: true, sparse: true },
+  qrToken: { type: String, required: true }, checkedIn: { type: Boolean, default: false }, checkedInAt: { type: Date, default: null },
+}, { timestamps: true });
+bookingSchema.index({ userId: 1, createdAt: -1 });
+export const Booking = model("Booking", bookingSchema);
+
 export const Seat = model("Seat", new Schema({
   eventId: { type: Schema.Types.ObjectId, required: true, index: true },
   row: { type: String, required: true }, number: { type: Number, required: true },
