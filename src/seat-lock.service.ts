@@ -35,8 +35,8 @@ export async function lockSeats(input: {
       ],
     },
     [{ $set: {
-      status: "LOCKED", lockedBy: input.userId, lockExpiresAt: input.expiresAt,
-      lockedPriceInr: { $round: [{ $multiply: ["$basePriceInr", input.multiplier] }, 0] },
+      status: "LOCKED", lockedBy: input.userId, lockExpiresAt: input.expiresAt, splitRoomId: null,
+      lockedPriceInr: { $floor: { $add: [{ $multiply: ["$basePriceInr", input.multiplier] }, 0.5] } },
     } }],
     { session: input.session },
   );
