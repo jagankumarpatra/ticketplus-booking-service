@@ -6,7 +6,7 @@ import { ConflictError } from "../src/errors.js";
 import { Booking, Seat, SplitRoom } from "../src/models.js";
 import { lockSeats, runInTransaction } from "../src/seat-lock.service.js";
 import { app } from "../src/app.js";
-import { authResponseSchema, eventListResponseSchema, lockResponseSchema, seatMapResponseSchema } from "@ticketplus/contracts";
+import { authResponseSchema, bookingListResponseSchema, checkInResponseSchema, createEventResponseSchema, createSplitResponseSchema, errorResponseSchema, eventListResponseSchema, lockResponseSchema, pendingRefundsResponseSchema, seatMapResponseSchema, settlementResponseSchema, splitRoomResponseSchema, sweepResponseSchema, validatePaymentTargetResponseSchema } from "@ticketplus/contracts";
 
 describe("atomic seat locking", () => {
   let replica: MongoMemoryReplSet;
@@ -57,6 +57,7 @@ describe("atomic seat locking", () => {
   it("exposes authenticated event creation and returns one success and 49 HTTP conflicts", async () => {
     process.env.JWT_SECRET = "test-only-secret-at-least-32-characters";
     process.env.QR_TOKEN_SECRET = "different-test-qr-secret-at-least-32-chars";
+    process.env.INTERNAL_SERVICE_TOKEN = "test-internal-token";
     const server = app.listen(0);
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Server did not listen");
@@ -71,7 +72,7 @@ describe("atomic seat locking", () => {
       const { token, user } = authResponseSchema.parse(await registration.json());
       const eventResponse = await post("/api/events", { title: "Show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 1, basePriceInr: 500 }, token);
       expect(eventResponse.status).toBe(201);
-      const { event } = await eventResponse.json() as { event: { id: string } };
+      const { event } = createEventResponseSchema.parse(await eventResponse.json());
       eventListResponseSchema.parse(await (await fetch(`${url}/api/events`)).json());
       const stressResponse = await post(`/api/events/${event.id}/stress-test`, {}, token);
       expect(stressResponse.status).toBe(200);
@@ -88,15 +89,59 @@ describe("atomic seat locking", () => {
       await Booking.create({ _id: bookingId, userId: user.id, eventId: event.id, seatIds: [seats[0].id], seatLabels: ["A1"], totalAmountInr: 500, qrToken });
       const scans = await Promise.all(Array.from({ length: 2 }, () => post(`/api/bookings/${bookingId}/checkin`, { qrToken }, token)));
       expect(scans.map((scan) => scan.status).sort()).toEqual([200, 409]);
+      checkInResponseSchema.parse(await scans.find((scan) => scan.status === 200)!.json());
+      errorResponseSchema.parse(await scans.find((scan) => scan.status === 409)!.json());
+      bookingListResponseSchema.parse(await (await fetch(`${url}/api/bookings/me`, { headers: { authorization: `Bearer ${token}` } })).json());
       const groupEventResponse = await post("/api/events", { title: "Group show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 3, basePriceInr: 333 }, token);
       const groupEvent = (await groupEventResponse.json() as { event: { id: string } }).event;
       const groupSeats = seatMapResponseSchema.parse(await (await fetch(`${url}/api/events/${groupEvent.id}/seats`)).json()).seats;
       const splitResponse = await post("/api/splits", { eventId: groupEvent.id, seatIds: groupSeats.map((seat) => seat.id) }, token);
       expect(splitResponse.status).toBe(201);
-      const { roomCode } = await splitResponse.json() as { roomCode: string };
+      const { roomCode } = createSplitResponseSchema.parse(await splitResponse.json());
       const room = await SplitRoom.findOne({ roomCode }).lean();
       expect(room?.slots.map((slot) => slot.amountInr)).toEqual([333, 333, 333]);
       expect(await Seat.countDocuments({ eventId: groupEvent.id, splitRoomId: room?._id, status: "LOCKED" })).toBe(3);
+      splitRoomResponseSchema.parse(await (await fetch(`${url}/api/splits/${roomCode}`, { headers: { authorization: `Bearer ${token}` } })).json());
+      const guest1 = authResponseSchema.parse(await (await post("/api/auth/guest", {})).json());
+      const guest2 = authResponseSchema.parse(await (await post("/api/auth/guest", {})).json());
+      const internalPost = (path: string, body: unknown) => fetch(url + path, { method: "POST", headers: {
+        "content-type": "application/json", "x-internal-service-token": "test-internal-token" }, body: JSON.stringify(body) });
+      const target = (slotIndexes: number[]) => ({ purpose: "SPLIT_SHARE", targetId: room!._id.toString(), slotIndexes });
+      expect((await post("/internal/payments/settle", {})).status).toBe(401);
+      expect((await internalPost("/internal/payments/validate-target", { userId: guest1.user.id, target: target([0]) })).status).toBe(403);
+      expect(validatePaymentTargetResponseSchema.parse(await (await internalPost("/internal/payments/validate-target", { userId: user.id, target: target([0]) })).json()).amountInr).toBe(333);
+      const settle = (userId: string, paymentId: string, slot: number) => internalPost("/internal/payments/settle", {
+        razorpayOrderId: `order_${paymentId}`, razorpayPaymentId: paymentId, userId, amountInr: 333, mode: "test", target: target([slot]),
+      });
+      expect(settlementResponseSchema.parse(await (await settle(user.id, "leader-payment", 0)).json())).toMatchObject({ status: "CAPTURED", duplicate: false });
+      expect(await (await settle(user.id, "leader-payment", 0)).json()).toMatchObject({ status: "CAPTURED", duplicate: true });
+      const race = await Promise.all([settle(guest1.user.id, "guest-payment-1", 1), settle(guest2.user.id, "guest-payment-2", 1)]);
+      const statuses = await Promise.all(race.map(async (response) => (await response.json() as { status: string }).status));
+      expect(statuses.sort()).toEqual(["CAPTURED", "REFUND_PENDING"]);
+      await SplitRoom.updateOne({ _id: room!._id }, { $set: { expiresAt: new Date(0) } });
+      await Seat.updateMany({ splitRoomId: room!._id }, { $set: { lockExpiresAt: new Date(0) } });
+      const expired = splitRoomResponseSchema.parse(await (await fetch(`${url}/api/splits/${roomCode}`, { headers: { authorization: `Bearer ${token}` } })).json());
+      expect(expired.status).toBe("EXPIRED");
+      expect(await Seat.countDocuments({ eventId: groupEvent.id, status: "AVAILABLE" })).toBe(3);
+      expect(await (await settle(guest2.user.id, "late-payment", 2)).json()).toMatchObject({ status: "REFUND_PENDING" });
+      const pending = pendingRefundsResponseSchema.parse(await (await fetch(`${url}/internal/refunds/pending`, { headers: { "x-internal-service-token": "test-internal-token" } })).json());
+      expect(pending.refunds.map((refund) => refund.paymentId)).toContain("leader-payment");
+      expect((await internalPost("/internal/refunds/leader-payment/result", { success: true, refundId: "refund_1" })).status).toBe(200);
+      const newRoomResponse = await post("/api/splits", { eventId: groupEvent.id, seatIds: groupSeats.slice(0, 2).map((seat) => seat.id) }, token);
+      expect(newRoomResponse.status).toBe(201);
+      const newRoomCode = (await newRoomResponse.json() as { roomCode: string }).roomCode;
+      const newRoom = await SplitRoom.findOne({ roomCode: newRoomCode }).lean();
+      const settleNew = (userId: string, paymentId: string, index: number) => internalPost("/internal/payments/settle", {
+        razorpayOrderId: `order_${paymentId}`, razorpayPaymentId: paymentId, userId, amountInr: 333, mode: "test",
+        target: { purpose: "SPLIT_SHARE", targetId: newRoom!._id.toString(), slotIndexes: [index] } });
+      expect(await (await settleNew(user.id, "new-leader", 0)).json()).toMatchObject({ status: "CAPTURED" });
+      const finalRace = await Promise.all([settleNew(guest1.user.id, "last-slot-one", 1), settleNew(guest2.user.id, "last-slot-two", 1)]);
+      const finalStatuses = await Promise.all(finalRace.map(async (response) => (await response.json() as { status: string }).status));
+      expect(finalStatuses.sort()).toEqual(["CAPTURED", "REFUND_PENDING"]);
+      expect((await SplitRoom.findById(newRoom!._id))?.status).toBe("COMPLETED");
+      expect(await Seat.countDocuments({ eventId: groupEvent.id, status: "BOOKED" })).toBe(2);
+      expect(await Booking.countDocuments({ splitRoomId: newRoom!._id })).toBe(2);
+      sweepResponseSchema.parse(await (await internalPost("/internal/sweep", {})).json());
     } finally { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
   }, 120_000);
 });

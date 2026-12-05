@@ -21,15 +21,32 @@ const splitSlotSchema = new Schema({
   index: { type: Number, required: true }, amountInr: { type: Number, required: true },
   isLeaderSlot: { type: Boolean, required: true }, paidBy: { type: Schema.Types.ObjectId, default: null },
 }, { _id: false });
+const participantSchema = new Schema({
+  userId: { type: Schema.Types.ObjectId, required: true }, userName: { type: String, required: true },
+  slotIndexes: [{ type: Number, required: true }], amountPaidInr: { type: Number, required: true },
+  razorpayOrderId: { type: String, required: true }, razorpayPaymentId: { type: String, required: true },
+  status: { type: String, enum: ["PAID", "REFUND_PENDING", "REFUNDED"], required: true }, paidAt: { type: Date, required: true },
+}, { _id: false });
 const splitRoomSchema = new Schema({
   roomCode: { type: String, required: true, unique: true }, eventId: { type: Schema.Types.ObjectId, required: true },
   leaderId: { type: Schema.Types.ObjectId, required: true }, seatIds: [{ type: Schema.Types.ObjectId, required: true }],
   seatLabels: [String], totalAmountInr: { type: Number, required: true }, totalShares: { type: Number, required: true },
-  slots: [splitSlotSchema], paidSharesCount: { type: Number, default: 0 },
+  slots: [splitSlotSchema], participants: [participantSchema], paidSharesCount: { type: Number, default: 0 },
   status: { type: String, enum: ["PENDING", "COMPLETED", "EXPIRED"], default: "PENDING" },
   expiresAt: { type: Date, required: true },
 }, { timestamps: true });
 export const SplitRoom = model("SplitRoom", splitRoomSchema);
+
+const paymentRecordSchema = new Schema({
+  razorpayOrderId: { type: String, required: true }, razorpayPaymentId: { type: String, required: true, unique: true },
+  userId: { type: Schema.Types.ObjectId, required: true }, targetId: { type: Schema.Types.ObjectId, required: true },
+  purpose: { type: String, enum: ["SPLIT_SHARE"], required: true }, amountInr: { type: Number, required: true },
+  mode: { type: String, enum: ["test", "live"], required: true },
+  status: { type: String, enum: ["CAPTURED", "REFUND_PENDING", "REFUNDED"], required: true },
+  refundAttempts: { type: Number, default: 0 }, nextRefundAt: { type: Date, default: Date.now }, refundId: String,
+}, { timestamps: true });
+paymentRecordSchema.index({ status: 1, nextRefundAt: 1 });
+export const PaymentRecord = model("PaymentRecord", paymentRecordSchema);
 
 export const Seat = model("Seat", new Schema({
   eventId: { type: Schema.Types.ObjectId, required: true, index: true },

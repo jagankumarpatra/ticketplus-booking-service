@@ -1,14 +1,15 @@
 import cors from "cors";
 import express from "express";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import mongoose, { Types } from "mongoose";
 import jwt from "jsonwebtoken";
 import { ZodError } from "zod";
-import { createEventRequestSchema, createSplitSlots, lockSeatsRequestSchema, loginRequestSchema, registerRequestSchema, rowLabel } from "@ticketplus/contracts";
+import { createEventRequestSchema, createSplitSlots, lockSeatsRequestSchema, loginRequestSchema, refundResultRequestSchema, registerRequestSchema, rowLabel, settlePaymentRequestSchema, validatePaymentTargetRequestSchema } from "@ticketplus/contracts";
 import { authenticate, hashPassword, signUser, verifyPassword } from "./auth.js";
 import { HttpError } from "./errors.js";
-import { Booking, Event, Seat, SplitRoom, User } from "./models.js";
+import { Booking, Event, PaymentRecord, Seat, SplitRoom, User } from "./models.js";
 import { lockSeats, runInTransaction } from "./seat-lock.service.js";
+import { expireRoom, settleSplitPayment, validateSplitTarget } from "./split-pay.service.js";
 
 const route = (handler: (req: express.Request, res: express.Response) => Promise<void>): express.RequestHandler =>
   (req, res, next) => { void handler(req, res).catch(next); };
@@ -149,8 +150,10 @@ app.post("/api/splits", route(async (req, res) => {
       await lockSeats({ eventId, seatIds, userId: actor.id, multiplier: event.currentMultiplier, expiresAt, session });
       const seats = await Seat.find({ _id: { $in: seatIds }, eventId }).session(session).lean();
       const totalAmountInr = seats.reduce((sum, seat) => sum + (seat.lockedPriceInr ?? 0), 0);
+      if (!Number.isSafeInteger(totalAmountInr) || totalAmountInr < seats.length) throw new HttpError(400, "Each split share must be at least one rupee");
+      const seatsById = new Map(seats.map((seat) => [seat._id.toString(), seat]));
       const [created] = await SplitRoom.create([{ roomCode: `SPLIT-${randomBytes(6).toString("hex").toUpperCase()}`,
-        eventId, leaderId: actor.id, seatIds, seatLabels: seats.map((seat) => `${seat.row}${seat.number}`),
+        eventId, leaderId: actor.id, seatIds, seatLabels: seatIds.map((id) => { const seat = seatsById.get(id.toString())!; return `${seat.row}${seat.number}`; }),
         totalAmountInr, totalShares: seats.length, slots: createSplitSlots(totalAmountInr, seats.length), expiresAt }], { session });
       await Seat.updateMany({ _id: { $in: seatIds }, eventId, lockedBy: actor.id, status: "LOCKED" }, { $set: { splitRoomId: created._id } }, { session });
       return created;
@@ -158,10 +161,80 @@ app.post("/api/splits", route(async (req, res) => {
     res.status(201).json({ roomCode: room.roomCode, expiresAt: room.expiresAt.toISOString(), serverNow: new Date().toISOString() });
   } finally { await session.endSession(); }
 }));
+app.get("/api/splits/:roomCode", route(async (req, res) => {
+  authenticate(req.header("authorization"));
+  const room = await SplitRoom.findOne({ roomCode: req.params.roomCode });
+  if (!room) throw new HttpError(404, "Split room not found");
+  if (room.status === "PENDING" && room.expiresAt <= new Date()) await expireRoom(room._id);
+  const current = await SplitRoom.findById(room._id).lean();
+  if (!current) throw new HttpError(404, "Split room not found");
+  res.json({ roomCode: current.roomCode, eventId: current.eventId.toString(), leaderId: current.leaderId.toString(),
+    seatLabels: current.seatLabels, totalAmountInr: current.totalAmountInr, totalShares: current.totalShares,
+    slots: current.slots.map((slot) => ({ index: slot.index, amountInr: slot.amountInr, isLeaderSlot: slot.isLeaderSlot, paidBy: slot.paidBy?.toString() ?? null })),
+    participants: current.participants.map((participant) => ({ userId: participant.userId.toString(), userName: participant.userName,
+      slotIndexes: participant.slotIndexes, amountPaidInr: participant.amountPaidInr, status: participant.status })),
+    status: current.status, expiresAt: current.expiresAt.toISOString(), serverNow: new Date().toISOString() });
+}));
+app.use("/internal", (req, _res, next) => {
+  const expected = process.env.INTERNAL_SERVICE_TOKEN;
+  const actual = req.header("x-internal-service-token");
+  if (!expected || !actual || Buffer.byteLength(expected) !== Buffer.byteLength(actual) || !timingSafeEqual(Buffer.from(expected), Buffer.from(actual))) {
+    next(new HttpError(401, "Invalid internal service token")); return;
+  }
+  next();
+});
+app.post("/internal/payments/validate-target", route(async (req, res) => {
+  const input = validatePaymentTargetRequestSchema.parse(req.body);
+  if (input.target.purpose !== "SPLIT_SHARE") throw new HttpError(400, "Only split payments are supported here");
+  res.json(await validateSplitTarget(input.userId, input.target.targetId, input.target.slotIndexes));
+}));
+app.post("/internal/payments/settle", route(async (req, res) => {
+  const input = settlePaymentRequestSchema.parse(req.body);
+  if (input.target.purpose !== "SPLIT_SHARE") throw new HttpError(400, "Only split payments are supported here");
+  res.json(await settleSplitPayment({ ...input, target: input.target }));
+}));
+app.post("/internal/sweep", route(async (_req, res) => {
+  const now = new Date();
+  const rooms = await SplitRoom.find({ status: "PENDING", expiresAt: { $lte: now } }).select("_id").lean();
+  let expiredRooms = 0;
+  for (const room of rooms) if (await expireRoom(room._id, now)) expiredRooms++;
+  const released = await Seat.updateMany({ status: "LOCKED", lockExpiresAt: { $lte: now } },
+    { $set: { status: "AVAILABLE", lockedBy: null, lockedPriceInr: null, lockExpiresAt: null, splitRoomId: null } });
+  const refundsPending = await PaymentRecord.countDocuments({ status: "REFUND_PENDING" });
+  res.json({ releasedSeats: released.modifiedCount, expiredRooms, refundsPending, serverNow: now.toISOString() });
+}));
+app.get("/internal/refunds/pending", route(async (_req, res) => {
+  const records = await PaymentRecord.find({ status: "REFUND_PENDING", nextRefundAt: { $lte: new Date() } }).limit(100).lean();
+  res.json({ refunds: records.map((record) => ({ paymentId: record.razorpayPaymentId, amountInr: record.amountInr, mode: record.mode, refundAttempts: record.refundAttempts })) });
+}));
+app.post("/internal/refunds/:paymentId/result", route(async (req, res) => {
+  const result = refundResultRequestSchema.parse(req.body);
+  const paymentId = req.params.paymentId;
+  if (typeof paymentId !== "string") throw new HttpError(400, "Invalid payment ID");
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const record = await PaymentRecord.findOne({ razorpayPaymentId: paymentId }).session(session);
+      if (!record) throw new HttpError(404, "Payment not found");
+      if (record.status === "REFUNDED") return;
+      if (record.status !== "REFUND_PENDING") throw new HttpError(409, "Payment is not awaiting refund");
+      record.refundAttempts += 1;
+      if (result.success) { record.status = "REFUNDED"; record.refundId = result.refundId; }
+      else record.nextRefundAt = new Date(Date.now() + Math.min(3_600_000, 60_000 * 2 ** Math.min(record.refundAttempts - 1, 6)));
+      await record.save({ session });
+      if (result.success) await SplitRoom.updateOne({ _id: record.targetId }, { $set: { "participants.$[participant].status": "REFUNDED" } },
+        { session, arrayFilters: [{ "participant.razorpayPaymentId": paymentId }] });
+    });
+    res.json({ ok: true });
+  } finally { await session.endSession(); }
+}));
 app.get("/api/bookings/me", route(async (req, res) => {
   const actor = authenticate(req.header("authorization"));
   const bookings = await Booking.find({ userId: actor.id }).sort({ createdAt: -1 }).lean();
-  res.json({ bookings, refunds: [], serverNow: new Date().toISOString() });
+  const refunds = await PaymentRecord.find({ userId: actor.id, status: { $in: ["REFUND_PENDING", "REFUNDED"] } }).lean();
+  res.json({ bookings: bookings.map((booking) => ({ id: booking._id.toString(), eventId: booking.eventId.toString(), seatLabels: booking.seatLabels,
+    totalAmountInr: booking.totalAmountInr, qrToken: booking.qrToken, checkedIn: booking.checkedIn, createdAt: booking.createdAt.toISOString() })),
+    refunds: refunds.map((payment) => ({ paymentId: payment.razorpayPaymentId, amountInr: payment.amountInr, status: payment.status })), serverNow: new Date().toISOString() });
 }));
 app.post("/api/bookings/:id/checkin", route(async (req, res) => {
   const actor = authenticate(req.header("authorization"));
@@ -187,9 +260,12 @@ app.post("/api/bookings/:id/checkin", route(async (req, res) => {
   res.json({ bookingId: booking._id, checkedInAt: now.toISOString() });
 }));
 app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  if (error instanceof ZodError) { res.status(400).json({ error: "Invalid request", issues: error.issues }); return; }
-  if (error instanceof HttpError) { res.status(error.status).json({ error: error.message }); return; }
-  if ((error as { code?: number })?.code === 11000) { res.status(409).json({ error: "A record already exists" }); return; }
+  if (error instanceof ZodError) { res.status(400).json({ code: "VALIDATION_ERROR", message: "Invalid request", issues: error.issues }); return; }
+  if (error instanceof HttpError) {
+    const code = ({ 400: "VALIDATION_ERROR", 401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND", 409: "CONFLICT" } as Record<number, string>)[error.status] ?? "INTERNAL_ERROR";
+    res.status(error.status).json({ code, message: error.message }); return;
+  }
+  if ((error as { code?: number })?.code === 11000) { res.status(409).json({ code: "CONFLICT", message: "A record already exists" }); return; }
   console.error(error);
-  res.status(500).json({ error: "Internal server error" });
+  res.status(500).json({ code: "INTERNAL_ERROR", message: "Internal server error" });
 });
