@@ -17,6 +17,21 @@ const bookingSchema = new Schema({
 bookingSchema.index({ userId: 1, createdAt: -1 });
 export const Booking = model("Booking", bookingSchema);
 
+const soloHoldSchema = new Schema({
+  userId: { type: Schema.Types.ObjectId, required: true }, eventId: { type: Schema.Types.ObjectId, required: true },
+  seatIds: [{ type: Schema.Types.ObjectId, required: true }], seatLabels: [String], totalAmountInr: { type: Number, required: true },
+  expiresAt: { type: Date, required: true }, status: { type: String, enum: ["PENDING", "COMPLETED", "EXPIRED"], default: "PENDING" },
+}, { timestamps: true });
+export const SoloHold = model("SoloHold", soloHoldSchema);
+
+const paymentOrderSchema = new Schema({
+  razorpayOrderId: { type: String, required: true, unique: true }, userId: { type: Schema.Types.ObjectId, required: true },
+  purpose: { type: String, enum: ["SOLO_BOOKING", "SPLIT_SHARE"], required: true }, targetId: { type: Schema.Types.ObjectId, required: true },
+  slotIndexes: [{ type: Number }], amountInr: { type: Number, required: true }, mode: { type: String, enum: ["test", "live"], required: true },
+  idempotencyKey: { type: String, required: true, unique: true },
+}, { timestamps: true });
+export const PaymentOrder = model("PaymentOrder", paymentOrderSchema);
+
 const splitSlotSchema = new Schema({
   index: { type: Number, required: true }, amountInr: { type: Number, required: true },
   isLeaderSlot: { type: Boolean, required: true }, paidBy: { type: Schema.Types.ObjectId, default: null },
@@ -40,7 +55,7 @@ export const SplitRoom = model("SplitRoom", splitRoomSchema);
 const paymentRecordSchema = new Schema({
   razorpayOrderId: { type: String, required: true }, razorpayPaymentId: { type: String, required: true, unique: true },
   userId: { type: Schema.Types.ObjectId, required: true }, targetId: { type: Schema.Types.ObjectId, required: true },
-  purpose: { type: String, enum: ["SPLIT_SHARE"], required: true }, amountInr: { type: Number, required: true },
+  purpose: { type: String, enum: ["SOLO_BOOKING", "SPLIT_SHARE"], required: true }, amountInr: { type: Number, required: true },
   mode: { type: String, enum: ["test", "live"], required: true },
   status: { type: String, enum: ["CAPTURED", "REFUND_PENDING", "REFUNDED"], required: true },
   refundAttempts: { type: Number, default: 0 }, nextRefundAt: { type: Date, default: Date.now }, refundId: String,

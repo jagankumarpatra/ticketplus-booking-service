@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@ticketplus/contracts':
-        specifier: github:jagankumarpatra/TicketPlus#v1.0.1
-        version: https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/d5d27bbc189e2a8bffb26ed54c4626be994157f7
+        specifier: github:jagankumarpatra/TicketPlus#v1.0.2
+        version: https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/68080388ef01be9b3e39a324334dd07f24c45c21
       cors:
         specifier: ^2.8.5
         version: 2.8.6
@@ -435,9 +435,9 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/d5d27bbc189e2a8bffb26ed54c4626be994157f7':
-    resolution: {gitHosted: true, integrity: sha512-mW3J41EZu4SlQtWbYbbH/LoxH1jOWzyjDSbfx4VHSiLhMhQL4d5TJvC1RGT6I5Uo6FSbwVAdGQSvQ5PrWb4DVw==, tarball: https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/d5d27bbc189e2a8bffb26ed54c4626be994157f7}
-    version: 1.0.1
+  '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/68080388ef01be9b3e39a324334dd07f24c45c21':
+    resolution: {gitHosted: true, integrity: sha512-sM0mFybT/OPxN0AHuvEfX1tlIg2z3jzZVokVk/dNjPuaZHsBVko9VJ07AdSulJFOe1KeSQ4Jvoe9L0NGaC5qIw==, tarball: https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/68080388ef01be9b3e39a324334dd07f24c45c21}
+    version: 1.0.2
 
   '@types/body-parser@2.2.0':
     resolution: {integrity: sha512-2xqOfKcCjEVvPzOqRa3Db4+CzY45+urO0ib+EvtV5G8z2SRhjVsEI8C6fXZjd0gLEszk27Z3UTpSgTI5Nh5QTg==}
@@ -1931,7 +1931,7 @@ snapshots:
   '@rollup/rollup-win32-x64-msvc@4.69.3':
     optional: true
 
-  '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/d5d27bbc189e2a8bffb26ed54c4626be994157f7':
+  '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/68080388ef01be9b3e39a324334dd07f24c45c21':
     dependencies:
       zod: 3.25.76
 

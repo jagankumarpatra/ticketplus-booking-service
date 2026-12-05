@@ -1,6 +1,6 @@
 # ticketplus-booking-service
 
-Booking-service foundation for TicketPlus. It implements authentication, event and seat APIs, atomic holds, split-room coordination, QR check-in, and Redis-backed realtime demand signals. Payment order creation and verification remain in Phase 4.
+Booking-service owns authentication, event and seat APIs, atomic holds, split-room coordination, QR check-in, and Redis-backed realtime demand signals. It stores trusted payment order records and settles verified payments; the serverless operations repository performs Razorpay order creation and signature verification.
 
 Use Node 22 and pnpm 11.25.0. Run `pnpm install`, `pnpm lint`, `pnpm typecheck`, and `pnpm test`. The MongoDB connection requires a replica set for transaction support.
 
