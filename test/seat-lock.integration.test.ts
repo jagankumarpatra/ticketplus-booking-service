@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConflictError } from "../src/errors.js";
 import { Seat } from "../src/models.js";
 import { lockSeats, runInTransaction } from "../src/seat-lock.service.js";
+import { app } from "../src/app.js";
 
 describe("atomic seat locking", () => {
   let replica: MongoMemoryReplSet;
@@ -50,4 +51,29 @@ describe("atomic seat locking", () => {
       expect(updated?.splitRoomId).toBeNull();
     } finally { await session.endSession(); }
   });
+
+  it("exposes authenticated event creation and returns one success and 49 HTTP conflicts", async () => {
+    process.env.JWT_SECRET = "test-only-secret-at-least-32-characters";
+    const server = app.listen(0);
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Server did not listen");
+    const url = `http://127.0.0.1:${address.port}`;
+    const post = (path: string, body: unknown, token?: string) => fetch(url + path, {
+      method: "POST", headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify(body),
+    });
+    try {
+      const registration = await post("/api/auth/register", { name: "Host", email: "host@example.test", password: "password123", role: "ORGANIZER" });
+      expect(registration.status).toBe(201);
+      const { token } = await registration.json() as { token: string };
+      const eventResponse = await post("/api/events", { title: "Show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 1, basePriceInr: 500 }, token);
+      expect(eventResponse.status).toBe(201);
+      const { event } = await eventResponse.json() as { event: { _id: string } };
+      const seatsResponse = await fetch(`${url}/api/events/${event._id}/seats`);
+      const { seats } = await seatsResponse.json() as { seats: { _id: string }[] };
+      const results = await Promise.all(Array.from({ length: 50 }, () => post("/api/bookings/lock", { eventId: event._id, seatIds: [seats[0]._id] }, token)));
+      expect(results.filter((result) => result.status === 200)).toHaveLength(1);
+      expect(results.filter((result) => result.status === 409)).toHaveLength(49);
+    } finally { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
+  }, 120_000);
 });
