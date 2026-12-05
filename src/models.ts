@@ -17,6 +17,20 @@ const bookingSchema = new Schema({
 bookingSchema.index({ userId: 1, createdAt: -1 });
 export const Booking = model("Booking", bookingSchema);
 
+const splitSlotSchema = new Schema({
+  index: { type: Number, required: true }, amountInr: { type: Number, required: true },
+  isLeaderSlot: { type: Boolean, required: true }, paidBy: { type: Schema.Types.ObjectId, default: null },
+}, { _id: false });
+const splitRoomSchema = new Schema({
+  roomCode: { type: String, required: true, unique: true }, eventId: { type: Schema.Types.ObjectId, required: true },
+  leaderId: { type: Schema.Types.ObjectId, required: true }, seatIds: [{ type: Schema.Types.ObjectId, required: true }],
+  seatLabels: [String], totalAmountInr: { type: Number, required: true }, totalShares: { type: Number, required: true },
+  slots: [splitSlotSchema], paidSharesCount: { type: Number, default: 0 },
+  status: { type: String, enum: ["PENDING", "COMPLETED", "EXPIRED"], default: "PENDING" },
+  expiresAt: { type: Date, required: true },
+}, { timestamps: true });
+export const SplitRoom = model("SplitRoom", splitRoomSchema);
+
 export const Seat = model("Seat", new Schema({
   eventId: { type: Schema.Types.ObjectId, required: true, index: true },
   row: { type: String, required: true }, number: { type: Number, required: true },

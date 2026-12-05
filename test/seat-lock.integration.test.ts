@@ -3,7 +3,7 @@ import jwt from "jsonwebtoken";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConflictError } from "../src/errors.js";
-import { Booking, Seat } from "../src/models.js";
+import { Booking, Seat, SplitRoom } from "../src/models.js";
 import { lockSeats, runInTransaction } from "../src/seat-lock.service.js";
 import { app } from "../src/app.js";
 import { authResponseSchema, eventListResponseSchema, lockResponseSchema, seatMapResponseSchema } from "@ticketplus/contracts";
@@ -11,7 +11,7 @@ import { authResponseSchema, eventListResponseSchema, lockResponseSchema, seatMa
 describe("atomic seat locking", () => {
   let replica: MongoMemoryReplSet;
   beforeAll(async () => {
-    replica = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+    replica = await MongoMemoryReplSet.create({ replSet: { count: 1 }, instanceOpts: [{ launchTimeout: 60_000 }] });
     await mongoose.connect(replica.getUri());
     await Seat.init();
   }, 120_000);
@@ -88,6 +88,15 @@ describe("atomic seat locking", () => {
       await Booking.create({ _id: bookingId, userId: user.id, eventId: event.id, seatIds: [seats[0].id], seatLabels: ["A1"], totalAmountInr: 500, qrToken });
       const scans = await Promise.all(Array.from({ length: 2 }, () => post(`/api/bookings/${bookingId}/checkin`, { qrToken }, token)));
       expect(scans.map((scan) => scan.status).sort()).toEqual([200, 409]);
+      const groupEventResponse = await post("/api/events", { title: "Group show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 3, basePriceInr: 333 }, token);
+      const groupEvent = (await groupEventResponse.json() as { event: { id: string } }).event;
+      const groupSeats = seatMapResponseSchema.parse(await (await fetch(`${url}/api/events/${groupEvent.id}/seats`)).json()).seats;
+      const splitResponse = await post("/api/splits", { eventId: groupEvent.id, seatIds: groupSeats.map((seat) => seat.id) }, token);
+      expect(splitResponse.status).toBe(201);
+      const { roomCode } = await splitResponse.json() as { roomCode: string };
+      const room = await SplitRoom.findOne({ roomCode }).lean();
+      expect(room?.slots.map((slot) => slot.amountInr)).toEqual([333, 333, 333]);
+      expect(await Seat.countDocuments({ eventId: groupEvent.id, splitRoomId: room?._id, status: "LOCKED" })).toBe(3);
     } finally { await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); }
   }, 120_000);
 });

@@ -1,13 +1,13 @@
 import cors from "cors";
 import express from "express";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import mongoose, { Types } from "mongoose";
 import jwt from "jsonwebtoken";
 import { ZodError } from "zod";
-import { createEventRequestSchema, lockSeatsRequestSchema, loginRequestSchema, registerRequestSchema, rowLabel } from "@ticketplus/contracts";
+import { createEventRequestSchema, createSplitSlots, lockSeatsRequestSchema, loginRequestSchema, registerRequestSchema, rowLabel } from "@ticketplus/contracts";
 import { authenticate, hashPassword, signUser, verifyPassword } from "./auth.js";
 import { HttpError } from "./errors.js";
-import { Booking, Event, Seat, User } from "./models.js";
+import { Booking, Event, Seat, SplitRoom, User } from "./models.js";
 import { lockSeats, runInTransaction } from "./seat-lock.service.js";
 
 const route = (handler: (req: express.Request, res: express.Response) => Promise<void>): express.RequestHandler =>
@@ -133,6 +133,29 @@ app.post("/api/bookings/lock", route(async (req, res) => {
       return Seat.find({ _id: { $in: seatIds } }).session(session).lean();
     });
     res.json({ eventId, seats: seats.map((seat) => seatResponse(seat)), expiresAt: expiresAt.toISOString(), serverNow: new Date().toISOString() });
+  } finally { await session.endSession(); }
+}));
+app.post("/api/splits", route(async (req, res) => {
+  const actor = authenticate(req.header("authorization"));
+  const input = lockSeatsRequestSchema.parse(req.body);
+  const eventId = new Types.ObjectId(input.eventId), seatIds = input.seatIds.map((id) => new Types.ObjectId(id));
+  const session = await mongoose.startSession();
+  try {
+    const expiresAt = new Date(Date.now() + 420_000);
+    const room = await runInTransaction(session, async () => {
+      const event = await Event.findById(eventId).session(session);
+      if (!event) throw new HttpError(404, "Event not found");
+      if (event.eventDate <= new Date()) throw new HttpError(409, "Event has started");
+      await lockSeats({ eventId, seatIds, userId: actor.id, multiplier: event.currentMultiplier, expiresAt, session });
+      const seats = await Seat.find({ _id: { $in: seatIds }, eventId }).session(session).lean();
+      const totalAmountInr = seats.reduce((sum, seat) => sum + (seat.lockedPriceInr ?? 0), 0);
+      const [created] = await SplitRoom.create([{ roomCode: `SPLIT-${randomBytes(6).toString("hex").toUpperCase()}`,
+        eventId, leaderId: actor.id, seatIds, seatLabels: seats.map((seat) => `${seat.row}${seat.number}`),
+        totalAmountInr, totalShares: seats.length, slots: createSplitSlots(totalAmountInr, seats.length), expiresAt }], { session });
+      await Seat.updateMany({ _id: { $in: seatIds }, eventId, lockedBy: actor.id, status: "LOCKED" }, { $set: { splitRoomId: created._id } }, { session });
+      return created;
+    });
+    res.status(201).json({ roomCode: room.roomCode, expiresAt: room.expiresAt.toISOString(), serverNow: new Date().toISOString() });
   } finally { await session.endSession(); }
 }));
 app.get("/api/bookings/me", route(async (req, res) => {
