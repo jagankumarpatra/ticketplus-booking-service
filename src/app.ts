@@ -10,6 +10,25 @@ import { HttpError } from "./errors.js";
 import { Booking, Event, PaymentRecord, Seat, SplitRoom, User } from "./models.js";
 import { lockSeats, runInTransaction } from "./seat-lock.service.js";
 import { expireRoom, settleSplitPayment, validateSplitTarget } from "./split-pay.service.js";
+import type { TrafficService } from "./traffic.js";
+
+let traffic: TrafficService | undefined;
+export function setTrafficService(service: TrafficService) { traffic = service; }
+async function publish(message: object) {
+  if (!traffic) return;
+  try { await traffic.publish(message); } catch (error) { console.error("Realtime publish failed", error); }
+}
+async function beginHold(eventId: Types.ObjectId, seatIds: Types.ObjectId[], userId: Types.ObjectId) {
+  if (!traffic) return undefined;
+  const seats = await Seat.find({ eventId, _id: { $in: seatIds } }).select("row").lean();
+  return traffic.acquire(eventId.toString(), userId.toString(), seats.map((seat) => seat.row));
+}
+async function endHold(eventId: Types.ObjectId, seatIds: Types.ObjectId[], hold: Awaited<ReturnType<typeof beginHold>>, success: boolean) {
+  if (!hold || !traffic) return;
+  try { if (success) await traffic.success(eventId.toString(), seatIds.map(String), hold); }
+  catch (error) { console.error("Traffic update failed after hold", error); }
+  finally { try { await traffic.release(hold.leaseKey, hold.token); } catch (error) { console.error("Traffic lease release failed", error); } }
+}
 
 const route = (handler: (req: express.Request, res: express.Response) => Promise<void>): express.RequestHandler =>
   (req, res, next) => { void handler(req, res).catch(next); };
@@ -74,7 +93,9 @@ app.post("/api/events", route(async (req, res) => {
 }));
 app.get("/api/events", route(async (_req, res) => {
   const events = await Event.find({ eventDate: { $gt: new Date() } }).sort({ eventDate: 1 }).lean();
-  res.json({ events: events.map(eventResponse), serverNow: new Date().toISOString() });
+  const current = await Promise.all(events.map(async (event) => ({ ...eventResponse(event),
+    currentMultiplier: traffic ? await traffic.multiplier(event._id.toString()) : event.currentMultiplier })));
+  res.json({ events: current, serverNow: new Date().toISOString() });
 }));
 app.get("/api/events/:id/seats", route(async (req, res) => {
   const id = req.params.id;
@@ -83,7 +104,8 @@ app.get("/api/events/:id/seats", route(async (req, res) => {
   if (!event) throw new HttpError(404, "Event not found");
   const now = new Date();
   const seats = await Seat.find({ eventId: event._id }).lean();
-  res.json({ eventId: event._id, multiplier: event.currentMultiplier, seats: seats.map((seat) => seatResponse(seat, now)), serverNow: now.toISOString() });
+  const multiplier = traffic ? await traffic.multiplier(event._id.toString()) : event.currentMultiplier;
+  res.json({ eventId: event._id, multiplier, seats: seats.map((seat) => seatResponse(seat, now)), serverNow: now.toISOString() });
 }));
 app.post("/api/events/:id/stress-test", route(async (req, res) => {
   const actor = authenticate(req.header("authorization"));
@@ -123,31 +145,36 @@ app.post("/api/bookings/lock", route(async (req, res) => {
   const actor = authenticate(req.header("authorization"));
   const input = lockSeatsRequestSchema.parse(req.body);
   const eventId = new Types.ObjectId(input.eventId), seatIds = input.seatIds.map((id) => new Types.ObjectId(id));
+  const hold = await beginHold(eventId, seatIds, actor.id);
   const session = await mongoose.startSession();
+  let locked = false;
   try {
     const expiresAt = new Date(Date.now() + 300_000);
     const seats = await runInTransaction(session, async () => {
       const event = await Event.findById(eventId).session(session);
       if (!event) throw new HttpError(404, "Event not found");
       if (event.eventDate <= new Date()) throw new HttpError(409, "Event has started");
-      await lockSeats({ eventId, seatIds, userId: actor.id, multiplier: event.currentMultiplier, expiresAt, session });
+      await lockSeats({ eventId, seatIds, userId: actor.id, multiplier: hold?.multiplier ?? event.currentMultiplier, expiresAt, session });
       return Seat.find({ _id: { $in: seatIds } }).session(session).lean();
     });
+    locked = true;
     res.json({ eventId, seats: seats.map((seat) => seatResponse(seat)), expiresAt: expiresAt.toISOString(), serverNow: new Date().toISOString() });
-  } finally { await session.endSession(); }
+  } finally { await session.endSession(); await endHold(eventId, seatIds, hold, locked); }
 }));
 app.post("/api/splits", route(async (req, res) => {
   const actor = authenticate(req.header("authorization"));
   const input = lockSeatsRequestSchema.parse(req.body);
   const eventId = new Types.ObjectId(input.eventId), seatIds = input.seatIds.map((id) => new Types.ObjectId(id));
+  const hold = await beginHold(eventId, seatIds, actor.id);
   const session = await mongoose.startSession();
+  let locked = false;
   try {
     const expiresAt = new Date(Date.now() + 420_000);
     const room = await runInTransaction(session, async () => {
       const event = await Event.findById(eventId).session(session);
       if (!event) throw new HttpError(404, "Event not found");
       if (event.eventDate <= new Date()) throw new HttpError(409, "Event has started");
-      await lockSeats({ eventId, seatIds, userId: actor.id, multiplier: event.currentMultiplier, expiresAt, session });
+      await lockSeats({ eventId, seatIds, userId: actor.id, multiplier: hold?.multiplier ?? event.currentMultiplier, expiresAt, session });
       const seats = await Seat.find({ _id: { $in: seatIds }, eventId }).session(session).lean();
       const totalAmountInr = seats.reduce((sum, seat) => sum + (seat.lockedPriceInr ?? 0), 0);
       if (!Number.isSafeInteger(totalAmountInr) || totalAmountInr < seats.length) throw new HttpError(400, "Each split share must be at least one rupee");
@@ -158,14 +185,18 @@ app.post("/api/splits", route(async (req, res) => {
       await Seat.updateMany({ _id: { $in: seatIds }, eventId, lockedBy: actor.id, status: "LOCKED" }, { $set: { splitRoomId: created._id } }, { session });
       return created;
     });
+    locked = true;
     res.status(201).json({ roomCode: room.roomCode, expiresAt: room.expiresAt.toISOString(), serverNow: new Date().toISOString() });
-  } finally { await session.endSession(); }
+  } finally { await session.endSession(); await endHold(eventId, seatIds, hold, locked); }
 }));
 app.get("/api/splits/:roomCode", route(async (req, res) => {
   authenticate(req.header("authorization"));
   const room = await SplitRoom.findOne({ roomCode: req.params.roomCode });
   if (!room) throw new HttpError(404, "Split room not found");
-  if (room.status === "PENDING" && room.expiresAt <= new Date()) await expireRoom(room._id);
+  if (room.status === "PENDING" && room.expiresAt <= new Date() && await expireRoom(room._id)) {
+    await publish({ event: "split:expired", roomCode: room.roomCode });
+    await publish({ event: "seats:updated", eventId: room.eventId.toString(), seatIds: room.seatIds.map(String) });
+  }
   const current = await SplitRoom.findById(room._id).lean();
   if (!current) throw new HttpError(404, "Split room not found");
   res.json({ roomCode: current.roomCode, eventId: current.eventId.toString(), leaderId: current.leaderId.toString(),
@@ -183,6 +214,14 @@ app.use("/internal", (req, _res, next) => {
   }
   next();
 });
+app.get("/internal/realtime/authorize", route(async (req, res) => {
+  const { kind, id, userId } = req.query;
+  if (typeof kind !== "string" || typeof id !== "string" || typeof userId !== "string" || !Types.ObjectId.isValid(userId)) throw new HttpError(400, "Invalid room request");
+  if (!(await User.exists({ _id: userId, $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }] }))) throw new HttpError(403, "User unavailable");
+  const exists = kind === "event" && Types.ObjectId.isValid(id) ? await Event.exists({ _id: id }) : kind === "split" ? await SplitRoom.exists({ roomCode: id }) : null;
+  if (!exists) throw new HttpError(404, "Room not found");
+  res.json({ ok: true });
+}));
 app.post("/internal/payments/validate-target", route(async (req, res) => {
   const input = validatePaymentTargetRequestSchema.parse(req.body);
   if (input.target.purpose !== "SPLIT_SHARE") throw new HttpError(400, "Only split payments are supported here");
@@ -191,17 +230,36 @@ app.post("/internal/payments/validate-target", route(async (req, res) => {
 app.post("/internal/payments/settle", route(async (req, res) => {
   const input = settlePaymentRequestSchema.parse(req.body);
   if (input.target.purpose !== "SPLIT_SHARE") throw new HttpError(400, "Only split payments are supported here");
-  res.json(await settleSplitPayment({ ...input, target: input.target }));
+  const result = await settleSplitPayment({ ...input, target: input.target });
+  if (!result.duplicate) {
+    const room = await SplitRoom.findById(input.target.targetId).lean();
+    if (room) { await publish({ event: room.status === "COMPLETED" ? "split:completed" : room.status === "EXPIRED" ? "split:expired" : "split:updated", roomCode: room.roomCode });
+      if (room.status !== "PENDING") await publish({ event: "seats:updated", eventId: room.eventId.toString(), seatIds: room.seatIds.map(String) }); }
+  }
+  res.json(result);
 }));
 app.post("/internal/sweep", route(async (_req, res) => {
   const now = new Date();
-  const rooms = await SplitRoom.find({ status: "PENDING", expiresAt: { $lte: now } }).select("_id").lean();
+  const rooms = await SplitRoom.find({ status: "PENDING", expiresAt: { $lte: now } }).lean();
   let expiredRooms = 0;
-  for (const room of rooms) if (await expireRoom(room._id, now)) expiredRooms++;
-  const released = await Seat.updateMany({ status: "LOCKED", lockExpiresAt: { $lte: now } },
-    { $set: { status: "AVAILABLE", lockedBy: null, lockedPriceInr: null, lockExpiresAt: null, splitRoomId: null } });
+  for (const room of rooms) if (await expireRoom(room._id, now)) {
+    expiredRooms++;
+    await publish({ event: "split:expired", roomCode: room.roomCode });
+    await publish({ event: "seats:updated", eventId: room.eventId.toString(), seatIds: room.seatIds.map(String) });
+  }
+  const expiredSeats = await Seat.find({ status: "LOCKED", lockExpiresAt: { $lte: now } }).select("_id eventId").lean();
+  const releasedByEvent = new Map<string, string[]>();
+  for (const seat of expiredSeats) {
+    const released = await Seat.updateOne({ _id: seat._id, status: "LOCKED", lockExpiresAt: { $lte: now } },
+      { $set: { status: "AVAILABLE", lockedBy: null, lockedPriceInr: null, lockExpiresAt: null, splitRoomId: null } });
+    if (released.modifiedCount) {
+      const eventId = seat.eventId.toString();
+      releasedByEvent.set(eventId, [...(releasedByEvent.get(eventId) ?? []), seat._id.toString()]);
+    }
+  }
+  for (const [eventId, seatIds] of releasedByEvent) await publish({ event: "seats:updated", eventId, seatIds });
   const refundsPending = await PaymentRecord.countDocuments({ status: "REFUND_PENDING" });
-  res.json({ releasedSeats: released.modifiedCount, expiredRooms, refundsPending, serverNow: now.toISOString() });
+  res.json({ releasedSeats: [...releasedByEvent.values()].reduce((total, seats) => total + seats.length, 0), expiredRooms, refundsPending, serverNow: now.toISOString() });
 }));
 app.get("/internal/refunds/pending", route(async (_req, res) => {
   const records = await PaymentRecord.find({ status: "REFUND_PENDING", nextRefundAt: { $lte: new Date() } }).limit(100).lean();

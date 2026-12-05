@@ -98,6 +98,9 @@ describe("atomic seat locking", () => {
       const splitResponse = await post("/api/splits", { eventId: groupEvent.id, seatIds: groupSeats.map((seat) => seat.id) }, token);
       expect(splitResponse.status).toBe(201);
       const { roomCode } = createSplitResponseSchema.parse(await splitResponse.json());
+      const roomAuthUrl = `${url}/internal/realtime/authorize?kind=split&id=${roomCode}&userId=${user.id}`;
+      expect((await fetch(roomAuthUrl)).status).toBe(401);
+      expect((await fetch(roomAuthUrl, { headers: { "x-internal-service-token": "test-internal-token" } })).status).toBe(200);
       const room = await SplitRoom.findOne({ roomCode }).lean();
       expect(room?.slots.map((slot) => slot.amountInr)).toEqual([333, 333, 333]);
       expect(await Seat.countDocuments({ eventId: groupEvent.id, splitRoomId: room?._id, status: "LOCKED" })).toBe(3);
