@@ -1,0 +1,4 @@
+allowBuilds:
+  esbuild: true
+  mongodb-memory-server: true
+  '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/c2204b4f67d0b166fdbef25933483118c8632cde': true

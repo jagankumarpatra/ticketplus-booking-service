@@ -1,0 +1,22 @@
+{
+  "name": "ticketplus-booking-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "lint": "eslint src test --max-warnings=0"
+  },
+  "dependencies": {
+    "@ticketplus/contracts": "github:jagankumarpatra/TicketPlus#v1.0.0",
+    "cors": "^2.8.5", "dotenv": "^16.4.7", "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2", "mongoose": "^8.12.1", "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17", "@types/express": "^5.0.1", "@types/jsonwebtoken": "^9.0.9",
+    "@types/node": "^22.13.10", "eslint": "^9.22.0", "mongodb-memory-server": "^10.1.4", "tsx": "^4.19.3", "typescript": "^5.8.2", "typescript-eslint": "^8.26.0", "vitest": "^3.0.8"
+  }
+}
