@@ -22,3 +22,25 @@ jobs:
       - run: pnpm test
         env:
           TEST_REDIS_URL: redis://127.0.0.1:6379
+      - run: pnpm build
+      - run: bash .github/scripts/test-render-deploy.sh
+  deploy-render:
+    needs: verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    permissions:
+      contents: read
+    concurrency:
+      group: render-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy verified commit and check health
+        shell: bash
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ vars.RENDER_SERVICE_ID }}
+          SERVICE_HEALTH_URL: ${{ vars.SERVICE_HEALTH_URL }}
+        run: bash .github/scripts/deploy-render.sh

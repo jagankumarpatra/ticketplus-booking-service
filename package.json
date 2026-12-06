@@ -1,9 +1,12 @@
 {
   "name": "ticketplus-booking-service",
   "version": "0.1.0",
+  "packageManager": "pnpm@11.25.0",
+  "engines": { "node": "22.x" },
   "private": true,
   "type": "module",
   "scripts": {
+    "start": "node dist/src/server.js",
     "dev": "tsx watch src/server.ts",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit",
