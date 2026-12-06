@@ -208,7 +208,7 @@ app.get("/api/splits/:roomCode", route(async (req, res) => {
   }
   const current = await SplitRoom.findById(room._id).lean();
   if (!current) throw new HttpError(404, "Split room not found");
-  res.json({ roomCode: current.roomCode, eventId: current.eventId.toString(), leaderId: current.leaderId.toString(),
+  res.json({ id: current._id.toString(), roomCode: current.roomCode, eventId: current.eventId.toString(), leaderId: current.leaderId.toString(),
     seatLabels: current.seatLabels, totalAmountInr: current.totalAmountInr, totalShares: current.totalShares,
     slots: current.slots.map((slot) => ({ index: slot.index, amountInr: slot.amountInr, isLeaderSlot: slot.isLeaderSlot, paidBy: slot.paidBy?.toString() ?? null })),
     participants: current.participants.map((participant) => ({ userId: participant.userId.toString(), userName: participant.userName,
