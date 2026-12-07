@@ -13,6 +13,8 @@ const bookingSchema = new Schema({
   splitRoomId: { type: Schema.Types.ObjectId, default: null }, seatIds: [{ type: Schema.Types.ObjectId }],
   seatLabels: [String], totalAmountInr: { type: Number, required: true }, razorpayPaymentId: { type: String, unique: true, sparse: true },
   qrToken: { type: String, required: true }, checkedIn: { type: Boolean, default: false }, checkedInAt: { type: Date, default: null },
+  status: { type: String, enum: ["CONFIRMED", "CANCELLED"], default: "CONFIRMED" }, cancelledAt: { type: Date, default: null },
+  refundAmountPaise: { type: Number, default: null },
 }, { timestamps: true });
 bookingSchema.index({ userId: 1, createdAt: -1 });
 export const Booking = model("Booking", bookingSchema);
@@ -58,6 +60,7 @@ const paymentRecordSchema = new Schema({
   purpose: { type: String, enum: ["SOLO_BOOKING", "SPLIT_SHARE"], required: true }, amountInr: { type: Number, required: true },
   mode: { type: String, enum: ["test", "live"], required: true },
   status: { type: String, enum: ["CAPTURED", "REFUND_PENDING", "REFUNDED"], required: true },
+  refundAmountPaise: { type: Number, default: null },
   refundAttempts: { type: Number, default: 0 }, nextRefundAt: { type: Date, default: Date.now }, refundId: String,
 }, { timestamps: true });
 paymentRecordSchema.index({ status: 1, nextRefundAt: 1 });

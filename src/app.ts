@@ -12,6 +12,7 @@ import { lockSeats, runInTransaction } from "./seat-lock.service.js";
 import { expireRoom, settleSplitPayment, validateSplitTarget } from "./split-pay.service.js";
 import { settleSoloPayment, validateSoloTarget } from "./solo-pay.service.js";
 import type { TrafficService } from "./traffic.js";
+import { cancellationRefundPaise } from "./cancellation.js";
 
 let traffic: TrafficService | undefined;
 export function setTrafficService(service: TrafficService) { traffic = service; }
@@ -144,6 +145,7 @@ app.post("/api/events/:id/stress-test", route(async (req, res) => {
 }));
 app.post("/api/bookings/lock", route(async (req, res) => {
   const actor = authenticate(req.header("authorization"));
+  if (actor.role !== "USER") throw new HttpError(403, "Only attendee accounts can book tickets");
   const input = lockSeatsRequestSchema.parse(req.body);
   const eventId = new Types.ObjectId(input.eventId), seatIds = input.seatIds.map((id) => new Types.ObjectId(id));
   const hold = await beginHold(eventId, seatIds, actor.id);
@@ -169,6 +171,8 @@ app.post("/api/bookings/lock", route(async (req, res) => {
   } finally { await session.endSession(); await endHold(eventId, seatIds, hold, locked); }
 }));
 async function createSplitHold(userId: Types.ObjectId, input: z.infer<typeof lockSeatsRequestSchema>) {
+  const user = await User.findById(userId).select("role").lean();
+  if (!user || user.role !== "USER") throw new HttpError(403, "Only attendee accounts can book tickets");
   const eventId = new Types.ObjectId(input.eventId), seatIds = input.seatIds.map((id) => new Types.ObjectId(id));
   const hold = await beginHold(eventId, seatIds, userId);
   const session = await mongoose.startSession();
@@ -266,6 +270,7 @@ app.post("/internal/payments/validate-target", route(async (req, res) => {
   const input = validatePaymentTargetRequestSchema.parse(req.body);
   const user = await User.findById(input.userId).lean();
   if (!user || (user.expiresAt && user.expiresAt <= new Date())) throw new HttpError(401, "User unavailable");
+  if (user.role !== "USER") throw new HttpError(403, "Only attendee accounts can book tickets");
   const target = input.target.purpose === "SPLIT_SHARE" ? await validateSplitTarget(input.userId, input.target.targetId, input.target.slotIndexes) : await validateSoloTarget(input.userId, input.target.targetId);
   res.json({ ...target, isGuest: user.isGuest });
 }));
@@ -346,7 +351,7 @@ app.post("/internal/sweep", route(async (_req, res) => {
 }));
 app.get("/internal/refunds/pending", route(async (_req, res) => {
   const records = await PaymentRecord.find({ status: "REFUND_PENDING", nextRefundAt: { $lte: new Date() } }).limit(100).lean();
-  res.json({ refunds: records.map((record) => ({ paymentId: record.razorpayPaymentId, amountInr: record.amountInr, mode: record.mode, refundAttempts: record.refundAttempts })) });
+  res.json({ refunds: records.map((record) => ({ paymentId: record.razorpayPaymentId, amountInr: record.amountInr, refundAmountPaise: record.refundAmountPaise ?? record.amountInr * 100, mode: record.mode, refundAttempts: record.refundAttempts })) });
 }));
 app.post("/internal/refunds/:paymentId/result", route(async (req, res) => {
   const result = refundResultRequestSchema.parse(req.body);
@@ -374,8 +379,38 @@ app.get("/api/bookings/me", route(async (req, res) => {
   const bookings = await Booking.find({ userId: actor.id }).sort({ createdAt: -1 }).lean();
   const refunds = await PaymentRecord.find({ userId: actor.id, status: { $in: ["REFUND_PENDING", "REFUNDED"] } }).lean();
   res.json({ bookings: bookings.map((booking) => ({ id: booking._id.toString(), eventId: booking.eventId.toString(), seatLabels: booking.seatLabels,
-    totalAmountInr: booking.totalAmountInr, qrToken: booking.qrToken, checkedIn: booking.checkedIn, createdAt: booking.createdAt.toISOString() })),
-    refunds: refunds.map((payment) => ({ paymentId: payment.razorpayPaymentId, amountInr: payment.amountInr, status: payment.status })), serverNow: new Date().toISOString() });
+    totalAmountInr: booking.totalAmountInr, qrToken: booking.qrToken, checkedIn: booking.checkedIn, createdAt: booking.createdAt.toISOString(), status: booking.status ?? "CONFIRMED", refundAmountPaise: booking.refundAmountPaise ?? null })),
+    refunds: refunds.map((payment) => ({ paymentId: payment.razorpayPaymentId, amountInr: payment.amountInr, refundAmountPaise: payment.refundAmountPaise ?? payment.amountInr * 100, status: payment.status })), serverNow: new Date().toISOString() });
+}));
+app.post("/api/bookings/:id/cancel", route(async (req, res) => {
+  const actor = authenticate(req.header("authorization"));
+  const bookingId = req.params.id;
+  if (typeof bookingId !== "string" || !Types.ObjectId.isValid(bookingId)) throw new HttpError(400, "Invalid booking ID");
+  const session = await mongoose.startSession();
+  let result: { bookingId: string; status: string; refundAmountPaise: number; alreadyCancelled: boolean; eventId: string; seatIds: string[] } | undefined;
+  try {
+    await runInTransaction(session, async () => {
+      const booking = await Booking.findOne({ _id: bookingId, userId: actor.id }).session(session);
+      if (!booking) throw new HttpError(404, "Booking not found");
+      if (booking.status === "CANCELLED") { result = { bookingId, status: "CANCELLED", refundAmountPaise: booking.refundAmountPaise ?? 0, alreadyCancelled: true, eventId: booking.eventId.toString(), seatIds: [] }; return; }
+      if (booking.checkedIn) throw new HttpError(409, "A checked-in ticket cannot be cancelled");
+      const event = await Event.findById(booking.eventId).session(session);
+      if (!event) throw new HttpError(404, "Event not found");
+      const refundAmountPaise = cancellationRefundPaise(booking.totalAmountInr, event.eventDate);
+      const payment = await PaymentRecord.findOne({ razorpayPaymentId: booking.razorpayPaymentId, userId: actor.id, status: "CAPTURED" }).session(session);
+      if (!payment) throw new HttpError(409, "Payment is not available for cancellation; contact support");
+      const seats = await Seat.updateMany({ _id: { $in: booking.seatIds }, eventId: event._id, status: "BOOKED" }, { $set: { status: "AVAILABLE", lockedBy: null, lockedPriceInr: null, lockExpiresAt: null, splitRoomId: null } }, { session });
+      if (seats.modifiedCount !== booking.seatIds.length) throw new HttpError(409, "Seat state changed; contact support");
+      const inventory = await Event.updateOne({ _id: event._id, $expr: { $lte: [{ $add: ["$availableSeats", booking.seatIds.length] }, "$totalSeats"] } }, { $inc: { availableSeats: booking.seatIds.length } }, { session });
+      if (inventory.modifiedCount !== 1) throw new HttpError(409, "Event inventory needs review; contact support");
+      booking.status = "CANCELLED"; booking.cancelledAt = new Date(); booking.refundAmountPaise = refundAmountPaise; await booking.save({ session });
+      payment.status = "REFUND_PENDING"; payment.refundAmountPaise = refundAmountPaise; payment.nextRefundAt = new Date(); await payment.save({ session });
+      result = { bookingId, status: "CANCELLED", refundAmountPaise, alreadyCancelled: false, eventId: event._id.toString(), seatIds: booking.seatIds.map(String) };
+    });
+  } finally { await session.endSession(); }
+  if (!result) throw new Error("Cancellation did not complete");
+  if (!result.alreadyCancelled) await publish({ event: "seats:updated", eventId: result.eventId, seatIds: result.seatIds });
+  res.json({ bookingId: result.bookingId, status: result.status, refundAmountPaise: result.refundAmountPaise, alreadyCancelled: result.alreadyCancelled });
 }));
 app.post("/api/bookings/:id/checkin", route(async (req, res) => {
   const actor = authenticate(req.header("authorization"));
@@ -393,10 +428,10 @@ app.post("/api/bookings/:id/checkin", route(async (req, res) => {
   const event = await Event.findOne({ _id: payload.eventId, organizerId: actor.id });
   if (!event) throw new HttpError(403, "Only the event organizer can check in tickets");
   const now = new Date();
-  const booking = await Booking.findOneAndUpdate({ _id: bookingId, eventId: event._id, checkedIn: false }, { $set: { checkedIn: true, checkedInAt: now } }, { new: true });
+  const booking = await Booking.findOneAndUpdate({ _id: bookingId, eventId: event._id, checkedIn: false, status: { $ne: "CANCELLED" } }, { $set: { checkedIn: true, checkedInAt: now } }, { new: true });
   if (!booking) {
-    const exists = await Booking.exists({ _id: bookingId, eventId: event._id });
-    throw new HttpError(exists ? 409 : 404, exists ? "Ticket already used" : "Booking not found");
+    const existing = await Booking.findOne({ _id: bookingId, eventId: event._id }).select("status").lean();
+    throw new HttpError(existing ? 409 : 404, existing?.status === "CANCELLED" ? "Ticket was cancelled" : existing ? "Ticket already used" : "Booking not found");
   }
   res.json({ bookingId: booking._id, checkedInAt: now.toISOString() });
 }));

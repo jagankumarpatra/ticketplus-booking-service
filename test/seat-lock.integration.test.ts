@@ -69,17 +69,21 @@ describe("atomic seat locking", () => {
     try {
       const registration = await post("/api/auth/register", { name: "Host", email: "host@example.test", password: "password123", role: "ORGANIZER" });
       expect(registration.status).toBe(201);
-      const { token, user } = authResponseSchema.parse(await registration.json());
-      const eventResponse = await post("/api/events", { title: "Show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 1, basePriceInr: 500 }, token);
+      const { token: organizerToken } = authResponseSchema.parse(await registration.json());
+      const attendee = await post("/api/auth/register", { name: "Attendee", email: "attendee@example.test", password: "password123", role: "USER" });
+      const { token, user } = authResponseSchema.parse(await attendee.json());
+      const eventResponse = await post("/api/events", { title: "Show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 1, basePriceInr: 500 }, organizerToken);
       expect(eventResponse.status).toBe(201);
       const { event } = createEventResponseSchema.parse(await eventResponse.json());
       eventListResponseSchema.parse(await (await fetch(`${url}/api/events`)).json());
-      const stressResponse = await post(`/api/events/${event.id}/stress-test`, {}, token);
+      const stressResponse = await post(`/api/events/${event.id}/stress-test`, {}, organizerToken);
       expect(stressResponse.status).toBe(200);
       expect(await stressResponse.json()).toMatchObject({ successes: 1, conflicts: 49 });
       const seatsResponse = await fetch(`${url}/api/events/${event.id}/seats`);
       const { seats } = seatMapResponseSchema.parse(await seatsResponse.json());
       expect(seats[0].status).toBe("AVAILABLE");
+      expect((await post("/api/bookings/lock", { eventId: event.id, seatIds: [seats[0].id] }, organizerToken)).status).toBe(403);
+      expect((await post("/api/splits", { eventId: event.id, seatIds: [seats[0].id] }, organizerToken)).status).toBe(403);
       const results = await Promise.all(Array.from({ length: 50 }, () => post("/api/bookings/lock", { eventId: event.id, seatIds: [seats[0].id] }, token)));
       expect(results.filter((result) => result.status === 200)).toHaveLength(1);
       expect(results.filter((result) => result.status === 409)).toHaveLength(49);
@@ -87,12 +91,12 @@ describe("atomic seat locking", () => {
       const bookingId = new Types.ObjectId();
       const qrToken = jwt.sign({ bookingId: bookingId.toString(), eventId: event.id, seatLabels: ["A1"] }, process.env.QR_TOKEN_SECRET, { algorithm: "HS256", expiresIn: "1d" });
       await Booking.create({ _id: bookingId, userId: user.id, eventId: event.id, seatIds: [seats[0].id], seatLabels: ["A1"], totalAmountInr: 500, qrToken });
-      const scans = await Promise.all(Array.from({ length: 2 }, () => post(`/api/bookings/${bookingId}/checkin`, { qrToken }, token)));
+      const scans = await Promise.all(Array.from({ length: 2 }, () => post(`/api/bookings/${bookingId}/checkin`, { qrToken }, organizerToken)));
       expect(scans.map((scan) => scan.status).sort()).toEqual([200, 409]);
       checkInResponseSchema.parse(await scans.find((scan) => scan.status === 200)!.json());
       errorResponseSchema.parse(await scans.find((scan) => scan.status === 409)!.json());
       bookingListResponseSchema.parse(await (await fetch(`${url}/api/bookings/me`, { headers: { authorization: `Bearer ${token}` } })).json());
-      const groupEventResponse = await post("/api/events", { title: "Group show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 3, basePriceInr: 333 }, token);
+      const groupEventResponse = await post("/api/events", { title: "Group show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 3, basePriceInr: 333 }, organizerToken);
       const groupEvent = (await groupEventResponse.json() as { event: { id: string } }).event;
       const groupSeats = seatMapResponseSchema.parse(await (await fetch(`${url}/api/events/${groupEvent.id}/seats`)).json()).seats;
       const splitResponse = await post("/api/splits", { eventId: groupEvent.id, seatIds: groupSeats.map((seat) => seat.id) }, token);
@@ -169,7 +173,7 @@ describe("atomic seat locking", () => {
       expect(duplicateResults.map((result) => result.duplicate).sort()).toEqual([false, true]);
       expect(duplicateResults.every((result) => result.status === "CAPTURED")).toBe(true);
       expect(await Booking.countDocuments({ razorpayPaymentId: "pay_solo" })).toBe(1);
-      const aiEvent = createEventResponseSchema.parse(await (await post("/api/events", { title: "AI show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 2, basePriceInr: 100 }, token)).json()).event;
+      const aiEvent = createEventResponseSchema.parse(await (await post("/api/events", { title: "AI show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 2, basePriceInr: 100 }, organizerToken)).json()).event;
       const aiSearch = await internalPost("/internal/ai/search-adjacent-seats", { eventId: aiEvent.id, count: 2, maxTotalInr: 200 });
       expect(aiSearch.status).toBe(200);
       const aiSeats = (await aiSearch.json() as { seats: { id: string }[]; totalAmountInr: number });
