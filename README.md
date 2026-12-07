@@ -1,5 +1,7 @@
 # TicketPlus Booking Service
 
+**[Open the live TicketPlus app ↗](https://ticketplus-serverless-ops-fh7d.vercel.app/)**
+
 ### The source of truth behind every seat
 
 This service owns the business rules that connect events, seat holds, bookings, split rooms, ticket state and check-in. Payment-provider calls live in serverless ops; verified payment outcomes are settled against booking records here.
