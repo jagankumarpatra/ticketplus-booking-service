@@ -2,10 +2,12 @@ import mongoose, { Types } from "mongoose";
 import jwt from "jsonwebtoken";
 import { Booking, Event, PaymentRecord, Seat, SplitRoom, User } from "./models.js";
 import { HttpError } from "./errors.js";
+import { queueNotification } from "./notifications.js";
+import { applyWalletEntry } from "./wallet.js";
 
 export type SplitPayment = {
   razorpayOrderId: string; razorpayPaymentId: string; userId: string; amountInr: number;
-  mode: "test" | "live"; target: { purpose: "SPLIT_SHARE"; targetId: string; slotIndexes: number[] };
+  mode: "test" | "live" | "wallet"; target: { purpose: "SPLIT_SHARE"; targetId: string; slotIndexes: number[] };
 };
 
 export async function validateSplitTarget(userId: string, roomId: string, indexes: number[]) {
@@ -23,7 +25,10 @@ export async function validateSplitTarget(userId: string, roomId: string, indexe
 
 export async function settleSplitPayment(input: SplitPayment) {
   const existing = await PaymentRecord.findOne({ razorpayPaymentId: input.razorpayPaymentId }).lean();
-  if (existing) return { paymentId: existing.razorpayPaymentId, status: existing.status, duplicate: true };
+  if (existing) {
+    if (input.mode === "wallet" && (String(existing.userId) !== input.userId || String(existing.targetId) !== input.target.targetId || existing.method !== "WALLET")) throw new HttpError(409, "Wallet payment key already used");
+    return { paymentId: existing.razorpayPaymentId, status: existing.status, duplicate: true };
+  }
   const staleRoom = await SplitRoom.findOne({ _id: input.target.targetId, status: "PENDING", expiresAt: { $lte: new Date() } }).select("_id").lean();
   if (staleRoom) await expireRoom(staleRoom._id);
   const session = await mongoose.startSession();
@@ -41,9 +46,11 @@ export async function settleSplitPayment(input: SplitPayment) {
         (isLeader || (indexes.length === 1 && indexes[0] !== 0 && !room.participants.some((participant) => participant.userId.equals(userId)))) &&
         selected.every((slot) => slot && !slot.paidBy) &&
         selected.reduce((sum, slot) => sum + (slot?.amountInr ?? 0), 0) === input.amountInr;
+      if (input.mode === "wallet" && !eligible) throw new HttpError(409, "Split share is unavailable");
       const status = eligible ? "CAPTURED" : "REFUND_PENDING";
+      if (input.mode === "wallet") await applyWalletEntry({ userId, deltaPaise: -input.amountInr * 100, idempotencyKey: `payment:${input.razorpayPaymentId}`, reason: "SPLIT_BOOKING", reference: input.target.targetId }, session);
       await PaymentRecord.create([{ razorpayOrderId: input.razorpayOrderId, razorpayPaymentId: input.razorpayPaymentId,
-        userId, targetId: roomId, purpose: "SPLIT_SHARE", amountInr: input.amountInr, mode: input.mode, status }], { session });
+        userId, targetId: roomId, purpose: "SPLIT_SHARE", amountInr: input.amountInr, mode: input.mode, method: input.mode === "wallet" ? "WALLET" : "RAZORPAY", status }], { session });
       if (eligible && room && user) {
         const claimed = await SplitRoom.findOneAndUpdate({ _id: roomId, status: "PENDING", expiresAt: { $gt: now },
           $and: indexes.map((index) => ({ slots: { $elemMatch: { index, paidBy: null } } })),
@@ -66,11 +73,23 @@ export async function settleSplitPayment(input: SplitPayment) {
           for (const participant of claimed.participants) {
             const bookingId = new Types.ObjectId();
             const labels = participant.slotIndexes.map((index) => claimed.seatLabels[index]);
+            const paidSlots = participant.slotIndexes.map((index) => claimed.slots.find((slot) => slot.index === index));
+            const hasTaxBreakdown = paidSlots.every((slot) => slot && slot.subtotalInr != null && slot.gstInr != null);
+            const subtotalInr = hasTaxBreakdown ? paidSlots.reduce((sum, slot) => sum + (slot?.subtotalInr ?? 0), 0) : null;
+            const gstInr = hasTaxBreakdown ? paidSlots.reduce((sum, slot) => sum + (slot?.gstInr ?? 0), 0) : null;
+            const discountInr = paidSlots.reduce((sum, slot) => sum + (slot?.discountInr ?? 0), 0);
+            const comboItems = paidSlots.flatMap((slot) => slot?.comboItems ?? []).reduce((items, item) => {
+              const existing = items.find((entry) => entry.comboId === item.comboId);
+              if (existing) existing.qty += item.qty; else items.push({ comboId: item.comboId, title: item.title, qty: item.qty, unitPriceInr: item.unitPriceInr });
+              return items;
+            }, [] as { comboId: string; title: string; qty: number; unitPriceInr: number }[]);
             const qrToken = jwt.sign({ bookingId: bookingId.toString(), eventId: event._id.toString(), seatLabels: labels,
               exp: Math.floor(event.eventDate.getTime() / 1000) + 86400 }, secret, { algorithm: "HS256" });
             await Booking.create([{ _id: bookingId, userId: participant.userId, eventId: claimed.eventId, splitRoomId: claimed._id,
               seatIds: participant.slotIndexes.map((index) => claimed.seatIds[index]), seatLabels: labels,
-              totalAmountInr: participant.amountPaidInr, razorpayPaymentId: participant.razorpayPaymentId, qrToken }], { session });
+              totalAmountInr: participant.amountPaidInr, subtotalInr, gstInr, organizerValueInr: subtotalInr ?? participant.amountPaidInr, comboItems, discountInr, promoCode: claimed.promoCode, razorpayPaymentId: participant.razorpayPaymentId, qrToken }], { session });
+            const account = await User.findById(participant.userId).select("email isGuest").session(session);
+            if (account && !account.isGuest) await queueNotification({ key: `booking:${bookingId}`, recipient: account.email, type: "BOOKING_CONFIRMED", eventTitle: event.title }, session);
           }
           await SplitRoom.updateOne({ _id: claimed._id, status: "PENDING" }, { $set: { status: "COMPLETED" } }, { session });
         }
@@ -81,7 +100,7 @@ export async function settleSplitPayment(input: SplitPayment) {
   } catch (error) {
     if ((error as { code?: number }).code === 11000) {
       const duplicate = await PaymentRecord.findOne({ razorpayPaymentId: input.razorpayPaymentId }).lean();
-      if (duplicate) return { paymentId: duplicate.razorpayPaymentId, status: duplicate.status, duplicate: true };
+      if (duplicate && (input.mode !== "wallet" || (String(duplicate.userId) === input.userId && String(duplicate.targetId) === input.target.targetId && duplicate.method === "WALLET"))) return { paymentId: duplicate.razorpayPaymentId, status: duplicate.status, duplicate: true };
     }
     throw error;
   } finally { await session.endSession(); }
@@ -97,7 +116,16 @@ export async function expireRoom(roomId: Types.ObjectId, now = new Date()): Prom
       if (!room) return;
       await Seat.updateMany({ splitRoomId: room._id, status: "LOCKED", lockExpiresAt: { $lte: now } },
         { $set: { status: "AVAILABLE", lockedBy: null, lockedPriceInr: null, lockExpiresAt: null, splitRoomId: null } }, { session });
-      await PaymentRecord.updateMany({ targetId: room._id, status: "CAPTURED" }, { $set: { status: "REFUND_PENDING", nextRefundAt: now } }, { session });
+      const walletPayments = await PaymentRecord.find({ targetId: room._id, status: "CAPTURED", method: "WALLET" }).session(session);
+      const event = walletPayments.length ? await Event.findById(room.eventId).select("title").session(session) : null;
+      for (const payment of walletPayments) {
+        await applyWalletEntry({ userId: payment.userId, deltaPaise: payment.amountInr * 100, idempotencyKey: `expiry-refund:${payment.razorpayPaymentId}`, reason: "SPLIT_EXPIRY_REFUND", reference: String(room._id) }, session);
+        payment.status = "REFUNDED"; payment.refundAmountPaise = payment.amountInr * 100; payment.refundId = `wallet:expiry:${payment._id}`; await payment.save({ session });
+        await SplitRoom.updateOne({ _id: room._id }, { $set: { "participants.$[participant].status": "REFUNDED" } }, { session, arrayFilters: [{ "participant.razorpayPaymentId": payment.razorpayPaymentId }] });
+        const account = await User.findById(payment.userId).select("email isGuest").session(session);
+        if (event && account && !account.isGuest) await queueNotification({ key: `refund:${payment.razorpayPaymentId}`, recipient: account.email, type: "REFUND_PROCESSED", eventTitle: event.title }, session);
+      }
+      await PaymentRecord.updateMany({ targetId: room._id, status: "CAPTURED", method: { $ne: "WALLET" } }, { $set: { status: "REFUND_PENDING", nextRefundAt: now } }, { session });
       expired = true;
     });
     return expired;

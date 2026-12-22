@@ -5,3 +5,5 @@ allowBuilds:
   '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/d5d27bbc189e2a8bffb26ed54c4626be994157f7': true
   '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/68080388ef01be9b3e39a324334dd07f24c45c21': true
   '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/dedff75d8b3ad62427b647bb6309c6bb410254b6': true
+
+  '@ticketplus/contracts@https://codeload.github.com/jagankumarpatra/TicketPlus/tar.gz/389caef7a87ca40f9249817db9a47c2cce8b2e9f': true

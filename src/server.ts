@@ -2,7 +2,7 @@ import "dotenv/config";
 import mongoose from "mongoose";
 import { app, setTrafficService } from "./app.js";
 import { TrafficService } from "./traffic.js";
-import { Booking, PaymentOrder, PaymentRecord, Seat, SplitRoom, User } from "./models.js";
+import { Booking, NotificationOutbox, PaymentOrder, PaymentRecord, ResaleListing, Seat, SplitRoom, User, WaitlistEntry, WalletEntry } from "./models.js";
 
 const port = Number(process.env.PORT ?? 4001);
 const uri = process.env.MONGODB_URI;
@@ -14,5 +14,5 @@ const traffic = new TrafficService(process.env.REDIS_URL);
 await traffic.ready();
 setTrafficService(traffic);
 await mongoose.connect(uri);
-await Promise.all([Booking.init(), PaymentOrder.init(), PaymentRecord.init(), Seat.init(), SplitRoom.init(), User.init()]);
+await Promise.all([Booking.init(), NotificationOutbox.init(), PaymentOrder.init(), PaymentRecord.init(), ResaleListing.init(), Seat.init(), SplitRoom.init(), User.init(), WaitlistEntry.init(), WalletEntry.init()]);
 app.listen(port, () => console.info(`booking-service listening on :${port}`));

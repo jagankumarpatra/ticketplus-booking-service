@@ -106,7 +106,7 @@ describe("atomic seat locking", () => {
       expect((await fetch(roomAuthUrl)).status).toBe(401);
       expect((await fetch(roomAuthUrl, { headers: { "x-internal-service-token": "test-internal-token" } })).status).toBe(200);
       const room = await SplitRoom.findOne({ roomCode }).lean();
-      expect(room?.slots.map((slot) => slot.amountInr)).toEqual([333, 333, 333]);
+      expect(room?.slots.map((slot) => slot.amountInr)).toEqual([393, 393, 393]);
       expect(await Seat.countDocuments({ eventId: groupEvent.id, splitRoomId: room?._id, status: "LOCKED" })).toBe(3);
       splitRoomResponseSchema.parse(await (await fetch(`${url}/api/splits/${roomCode}`, { headers: { authorization: `Bearer ${token}` } })).json());
       const guest1 = authResponseSchema.parse(await (await post("/api/auth/guest", {})).json());
@@ -116,13 +116,13 @@ describe("atomic seat locking", () => {
       const target = (slotIndexes: number[]) => ({ purpose: "SPLIT_SHARE", targetId: room!._id.toString(), slotIndexes });
       expect((await post("/internal/payments/settle", {})).status).toBe(401);
       expect((await internalPost("/internal/payments/validate-target", { userId: guest1.user.id, target: target([0]) })).status).toBe(403);
-      expect(validatePaymentTargetResponseSchema.parse(await (await internalPost("/internal/payments/validate-target", { userId: user.id, target: target([0]) })).json()).amountInr).toBe(333);
+      expect(validatePaymentTargetResponseSchema.parse(await (await internalPost("/internal/payments/validate-target", { userId: user.id, target: target([0]) })).json()).amountInr).toBe(393);
       for (const [paymentId, payerId, index] of [["leader-payment", user.id, 0], ["guest-payment-1", guest1.user.id, 1], ["guest-payment-2", guest2.user.id, 1], ["late-payment", guest2.user.id, 2]] as const) {
         await PaymentOrder.create({ razorpayOrderId: `order_${paymentId}`, userId: payerId, purpose: "SPLIT_SHARE", targetId: room!._id,
-          slotIndexes: [index], amountInr: 333, mode: "test", idempotencyKey: `test-${paymentId}` });
+          slotIndexes: [index], amountInr: 393, mode: "test", idempotencyKey: `test-${paymentId}` });
       }
       const settle = (userId: string, paymentId: string, slot: number) => internalPost("/internal/payments/settle", {
-        razorpayOrderId: `order_${paymentId}`, razorpayPaymentId: paymentId, userId, amountInr: 333, mode: "test", target: target([slot]),
+        razorpayOrderId: `order_${paymentId}`, razorpayPaymentId: paymentId, userId, amountInr: 393, mode: "test", target: target([slot]),
       });
       expect(settlementResponseSchema.parse(await (await settle(user.id, "leader-payment", 0)).json())).toMatchObject({ status: "CAPTURED", duplicate: false });
       expect(await (await settle(user.id, "leader-payment", 0)).json()).toMatchObject({ status: "CAPTURED", duplicate: true });
@@ -144,10 +144,10 @@ describe("atomic seat locking", () => {
       const newRoom = await SplitRoom.findOne({ roomCode: newRoomCode }).lean();
       for (const [paymentId, payerId, index] of [["new-leader", user.id, 0], ["last-slot-one", guest1.user.id, 1], ["last-slot-two", guest2.user.id, 1]] as const) {
         await PaymentOrder.create({ razorpayOrderId: `order_${paymentId}`, userId: payerId, purpose: "SPLIT_SHARE", targetId: newRoom!._id,
-          slotIndexes: [index], amountInr: 333, mode: "test", idempotencyKey: `test-${paymentId}` });
+          slotIndexes: [index], amountInr: 393, mode: "test", idempotencyKey: `test-${paymentId}` });
       }
       const settleNew = (userId: string, paymentId: string, index: number) => internalPost("/internal/payments/settle", {
-        razorpayOrderId: `order_${paymentId}`, razorpayPaymentId: paymentId, userId, amountInr: 333, mode: "test",
+        razorpayOrderId: `order_${paymentId}`, razorpayPaymentId: paymentId, userId, amountInr: 393, mode: "test",
         target: { purpose: "SPLIT_SHARE", targetId: newRoom!._id.toString(), slotIndexes: [index] } });
       expect(await (await settleNew(user.id, "new-leader", 0)).json()).toMatchObject({ status: "CAPTURED" });
       const finalRace = await Promise.all([settleNew(guest1.user.id, "last-slot-one", 1), settleNew(guest2.user.id, "last-slot-two", 1)]);
@@ -156,28 +156,32 @@ describe("atomic seat locking", () => {
       expect((await SplitRoom.findById(newRoom!._id))?.status).toBe("COMPLETED");
       expect(await Seat.countDocuments({ eventId: groupEvent.id, status: "BOOKED" })).toBe(2);
       expect(await Booking.countDocuments({ splitRoomId: newRoom!._id })).toBe(2);
+      const splitBookings = await Booking.find({ splitRoomId: newRoom!._id }).lean();
+      expect(splitBookings.reduce((sum, booking) => sum + (booking.subtotalInr ?? 0), 0)).toBe(666);
+      expect(splitBookings.reduce((sum, booking) => sum + (booking.gstInr ?? 0), 0)).toBe(120);
       sweepResponseSchema.parse(await (await internalPost("/internal/sweep", {})).json());
       const soloLock = await post("/api/bookings/lock", { eventId: groupEvent.id, seatIds: [groupSeats[2].id] }, token);
       expect(soloLock.status).toBe(200);
       const { holdId } = await soloLock.json() as { holdId: string };
       const soloTarget = { purpose: "SOLO_BOOKING", targetId: holdId };
       const validation = await internalPost("/internal/payments/validate-target", { userId: user.id, target: soloTarget });
-      expect(await validation.json()).toMatchObject({ amountInr: 333, isGuest: false });
-      const order = { razorpayOrderId: "order_solo", userId: user.id, target: soloTarget, amountInr: 333, mode: "test", idempotencyKey: "solo_order_123" };
+      expect(await validation.json()).toMatchObject({ amountInr: 393, isGuest: false });
+      const order = { razorpayOrderId: "order_solo", userId: user.id, target: soloTarget, amountInr: 393, mode: "test", idempotencyKey: "solo_order_123" };
       expect((await internalPost("/internal/payments/orders", order)).status).toBe(201);
       expect((await internalPost("/internal/payments/orders", { ...order, amountInr: 1 })).status).toBe(409);
-      const payment = { razorpayOrderId: "order_solo", razorpayPaymentId: "pay_solo", userId: user.id, amountInr: 333, mode: "test", target: soloTarget };
+      const payment = { razorpayOrderId: "order_solo", razorpayPaymentId: "pay_solo", userId: user.id, amountInr: 393, mode: "test", target: soloTarget };
       const duplicates = await Promise.all(Array.from({ length: 2 }, () => internalPost("/internal/payments/settle", payment)));
       expect(duplicates.map((response) => response.status)).toEqual([200, 200]);
       const duplicateResults = await Promise.all(duplicates.map(async (response) => await response.json() as { status: string; duplicate: boolean }));
       expect(duplicateResults.map((result) => result.duplicate).sort()).toEqual([false, true]);
       expect(duplicateResults.every((result) => result.status === "CAPTURED")).toBe(true);
       expect(await Booking.countDocuments({ razorpayPaymentId: "pay_solo" })).toBe(1);
+      expect(await Booking.findOne({ razorpayPaymentId: "pay_solo" }).lean()).toMatchObject({ subtotalInr: 333, gstInr: 60, totalAmountInr: 393 });
       const aiEvent = createEventResponseSchema.parse(await (await post("/api/events", { title: "AI show", venue: "Hall", city: "Pune", eventDate: new Date(Date.now() + 86_400_000).toISOString(), rowsCount: 1, seatsPerRow: 2, basePriceInr: 100 }, organizerToken)).json()).event;
-      const aiSearch = await internalPost("/internal/ai/search-adjacent-seats", { eventId: aiEvent.id, count: 2, maxTotalInr: 200 });
+      const aiSearch = await internalPost("/internal/ai/search-adjacent-seats", { eventId: aiEvent.id, count: 2, maxTotalInr: 236 });
       expect(aiSearch.status).toBe(200);
       const aiSeats = (await aiSearch.json() as { seats: { id: string }[]; totalAmountInr: number });
-      expect(aiSeats.totalAmountInr).toBe(200); expect(aiSeats.seats).toHaveLength(2);
+      expect(aiSeats.totalAmountInr).toBe(236); expect(aiSeats.seats).toHaveLength(2);
       expect((await internalPost("/internal/ai/create-split-hold", { userId: user.id, eventId: aiEvent.id, seatIds: [groupSeats[0].id] })).status).toBe(409);
       const aiHold = await internalPost("/internal/ai/create-split-hold", { userId: user.id, eventId: aiEvent.id, seatIds: aiSeats.seats.map((seat) => seat.id) });
       expect(aiHold.status).toBe(201);

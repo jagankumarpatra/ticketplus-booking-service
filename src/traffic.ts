@@ -35,6 +35,11 @@ export class TrafficService {
     await this.redis.zremrangebyscore(key, "-inf", Date.now() - 60_000);
     return (await this.redis.zcard(key)) >= 50 ? 1.15 : 1;
   }
+  async demandTtlMs(eventId: string) {
+    await this.ready();
+    const ttl = await this.redis.pttl(`ticketplus:demand:${eventId}`);
+    return ttl >= 0 ? ttl : null;
+  }
   async success(eventId: string, seatIds: string[], hold: { key: string; rows: string[]; multiplier: number }) {
     const now = Date.now(), demandKey = `ticketplus:demand:${eventId}`;
     const pipeline = this.redis.multi();
